@@ -35,6 +35,9 @@ author:
 normative:
 informative:
    RFC9000:
+   I-D.ietf-ccwg-bbr:
+   RFC9002:
+   RFC9959:
    I-D.cardwell-iccrg-bbr-congestion-control:
    I-D.ietf-quic-ack-frequency:
    I-D.ietf-moq-transport:
@@ -99,7 +102,7 @@ When designing real-time communication applications over QUIC, we want to
 maintaining low transmission delays but provide the best possible
 experience that the current transmission capacity allows. We elected
 to use the version 3 of the BBR congestion control algorithm
-(see {{I-D.cardwell-iccrg-bbr-congestion-control}} and
+(see {{I-D.ietf-ccwg-bbr}} and
 {{BBRv3-Slides}}).
 We found through experiments that while the BBR algorithm
 generally allow us to correctly and timely assess network capacity,
@@ -239,7 +242,7 @@ We can describe this process as a succession of phases:
 * and back to normal state, when the application queues are emptied rapidly.
 
 The driver queue fills during the "undetected suspension" state, which currently lasts one PTO,
-i.e., a bit more than one RTT. So we get at least one RTT worth of audio, 360p, 720p and 1080p
+i.e., a bit more than one RTT, unless the loss of feedback is detected sooner. So we get at least one RTT worth of audio, 360p, 720p and 1080p
 frames in the pipe-line, typically queued in front of the Wi-Fi driver. These frames
 will be delivered by the network before any other frame sent during the "resumption".
 We will observe some kind of "priority inversion".
@@ -320,54 +323,66 @@ We implemented several improvements to BBR for handling real time applications:
 
 * add an option for rapid start of ProbeBW-Up,
 
-* add explicit handling of "suspension" to BBR,
-
 * add detection of feedback loss to minimize building of queues during suspension,
 
 * exiting Probe BW UP on delay increase,
 
-* entering Probe BW UP after new streams are started
+* entering Probe BW UP when the application stops being limited,
+
+* re-entering Startup after a large bandwidth increase.
+
+A previous version of this draft also proposed an explicit handling of
+"suspension", triggered by the PTO timer. We do not recommend it anymore,
+see {{pto-reaction}}.
 
 ## Exit startup early upon RTT increase
 
 BBR exits start up if packet losses are observed, or if the estimated bottleneck bandwidth
 does not increase for 3 rounds. We added a third exit condition, exit the startup state if the RTT increases too much.
 
-We defined too much as "the RTT measurement is at least 25% larger than the min RTT. However, there
+We defined too much as "the RTT measurement is at least 25% larger than the min RTT". However, there
 can be significant jitter in RTT measurements, and we do not want to exit startup based
-solely on an event caused by random circumstances. Instead, we exit Startup only if
-7 consecutive measurements of the RTT are significantly larger than the Min RTT.
+solely on an event caused by random circumstances. We filter the jitter by considering the
+smallest of the last 7 RTT measurements. If even that value is too large, the delay is caused
+by a queue, not by jitter. We count the acknowledgements for which this is the case, and we exit
+Startup when the count exceeds 7. The count is reset when the smallest of the last 7
+measurements falls back to the min RTT. It is neither increased nor reset if that value is only
+slightly larger than the min RTT.
 
-Even with the requirement of 7 measurements, there is still a risk that spurious events cause
+The test is not used if the min RTT is so small (less than 128 microseconds in our
+implementation) that the variations of the RTT mostly reflect process scheduling.
+
+Even with this filter, there is still a risk that spurious events cause
 early exit of startup while the bandwidth is not properly assessed. We mitigate these risks
 by requiring an early entry in ProbeBW-Up state during the first ProbeBW epoch after StartUp.
 
 ## Rapid entry into ProbeBW-Up
 
 We add to the BBR state a flag "bw_probe_quickly", to signal a desire to enter the ProbeBW-Up
-state at the first opportunity. When that flag is set, instead of moving to the ProbeBW-Cruise
-state at the end of the ProbeBW-Down round, BBR moves directly to ProbeBW-Refill and then ProbeBW-UP.
-The flag is cleared after starting ProbeBW-UP.
+state soon. The flag is set when exiting Startup. When that flag is set, BBR picks a much shorter
+wait before the next bandwidth probe:
+
+* the number of rounds since the last probe is initialized to a random value of 0 or 1,
+  as in the BBR specification,
+
+* the maximum wall clock wait is set to the min RTT plus a random delay between 0 and 250ms,
+  instead of 2 to 3 seconds. If the min RTT is larger than 250ms, the random delay is
+  between 0 and the min RTT.
+
+BBR may still go through a short ProbeBW-Cruise state before ProbeBW-Refill and
+ProbeBW-Up. The flag remains set for as long as probing discovers more bandwidth: it is
+cleared after more than 3 consecutive cycles in which the estimated bandwidth did
+not increase by at least 1/15th, or if the rate of ECN CE marks is excessive.
 
 During each round of ProbeBW-Up, BBR will increase the pacing rate to 25% more than the measured
 value. The combination of exiting Startup after a delay test and then starting ProbeBW-UP quickly
 is very similar to the two phases of Hystart++ {{?RFC9406}}.
 
-## Explicit handling of suspension
-
-During Wi-Fi suspension, the BBR endpoint will not receive any acknowledgement. This
-will cause the PTO and then RTO timers to expire. We handle that issue by adding a
-"PTO recovery" flag to the BBR state. The flag is set if a PTO event occurs, at which
-point BBR enters "packet conservation" mode, in which only a single packet is sent
-after each PTO or RTO event.
-
-The first acknowledgement receiver after setting the PTO recovery flag causes the flag
-to be cleared, and BBR to reenter the "Startup" state.
-
 ## Detection of feedback loss.
 
-Detecting suspension by waiting for a PTO works, but still allows transmission of a full
-CWND worth of packets between the start of the suspension and the PTO timer. We mitigate
+During a suspension, the sender does not receive any acknowledgement, but BBR allows
+transmission of a full CWND worth of packets. These packets are queued, which
+causes the priority inversions described in {{suspension}}. We mitigate
 that by adding a "feedback lost" event.
 
 In normal operation, successive acknowledgements are received at short intervals.
@@ -378,31 +393,126 @@ packet acknowledgements do not arrive after twice the predicted interval.
 
 Our modified BBR code reacts to this event by resetting the CWND to the current "in-flight" value,
 which effectively prevents adding new packets until a next acknowledgement is received.
+The previous CWND is restored when that acknowledgement arrives, or if a PTO occurs. We only do that
+in the Drain and ProbeBW states, because during Startup the interval between acknowledgements
+is not yet well known.
 The "feedback lost" event typically arrives sooner than the PTO event, and thus helps
 avoiding queue building
 during the "undetected" phase of suspension defined in {{suspension}}.
 
 ## Exit ProbeBW-Up on delay increase.
 
-We added a test of delay increase when in ProbeBW-Up state. This helps avoiding build
+We added a test of delay increase when in ProbeBW-Up state. After spending at least one min RTT
+in that state, BBR moves to ProbeBW-Down if the smallest of the last 7 RTT measurements
+is at least 25% larger than the min RTT, or if the volume of data in flight exceeds 1.25 times the
+estimated BDP. This helps avoid building
 excessive queues in ProbeBW-up state, and it also avoids lingering in ProbeBW-up state
 (see {{lingering}}).
 
-## Entering ProbeBW-UP on the creation of new streams
+## Entering ProbeBW-UP when the application stops being limited
 
 The bandwidth drift issue happens largely because there is no synchronization between
-the increase of bandwidth demand and the probing cycle of BBR. We are considering adding
-a mechanism to synchronize bandwidth probing with period of higher bandwidth demand,
-characterized for example with the beginning of new streams.
+the increase of bandwidth demand and the probing cycle of BBR. We synchronize them by
+probing for bandwidth when the demand increases.
 
-At the time of this writing, this synchronization mechanism is not yet implemented.
+We first considered probing at the beginning of new streams, but the creation of a stream
+is not always a sign of higher demand, and the congestion control algorithm does not see it.
+Instead, we count the consecutive rounds in which the application was limited. If a round is not
+application limited after more than 3 rounds that were, BBR leaves ProbeBW-Down or
+ProbeBW-Cruise and enters ProbeBW-Refill, and then ProbeBW-UP, without waiting for the
+end of the normal probing interval.
+
+## Re-entering Startup after a large bandwidth increase {#bw-ceiling}
+
+When a "Spotty or Bad Wi-Fi" event ends, the available bandwidth may be several times larger
+than the current estimate. Growing by 25% in each ProbeBW-UP phase takes a long time to discover
+the new capacity. We remember the bandwidth estimated when entering the ProbeBW states after
+Startup. If the estimate becomes more than 50% larger than that value,
+BBR re-enters Startup.
+
+This matters most for media connections competing with other traffic. In a simulation of
+audio and video competing with a Cubic connection, removing this mechanism multiplied the
+average latency by 10.
+
+# Extensions under evaluation
+
+Our implementation includes two other extensions. We need more experience before
+recommending them:
+
+* Exit on path saturated: go back to the Drain state and reset the bandwidth estimate if the
+  delivery rate falls below one third of the pacing rate while the RTT is more than twice the min
+  RTT. The purpose is a quick reaction to a sudden loss of capacity. In simulations of a call
+  over a path whose capacity drops from 10 to 1 Mbps, the average latency of the audio
+  and low definition video is 71 ms with this extension, and 303 ms without it. The drawback is
+  that the test can also be triggered by delay jitter, in which case BBR sends less than the
+  path could carry. We keep it in our implementation, but the test needs to be refined.
+
+* Long RTT: use Hystart instead of Startup, and spend less time in ProbeRTT, if the
+  RTT is larger than 250ms. In our simulations, it has no significant effect, except on
+  a satellite path where the completion time is 6% better without it. We need to test more long delay
+  paths before deciding.
+
+# Choices left open by the BBR specification
+
+The BBR specification leaves some choices to the implementation. We made the following ones:
+
+* ECN: the packets are marked ECT(0), and the packets marked CE are counted as lost, one full size
+  packet per mark because the ECN counters of QUIC do not carry packet sizes. BBR also exits
+  Startup if more than 20% of the packets are marked.
+
+* Careful resume {{RFC9959}}: if the BDP is known from a previous connection, Startup begins with
+  the corresponding rate and window, and a gain of 1.25 instead of 2.77. BBR moves to the regular Startup
+  if the measured BDP exceeds the previous one by more than 12.5%.
+
+* Timer losses: BBR does not react to a PTO, which is not a proof of congestion. The response to
+  a "retransmission timeout" in the BBR specification is applied when QUIC detects persistent
+  congestion, see {{Section 7.6 of RFC9002}}.
+
+* Spurious persistent congestion: the BBR specification saves the state of the model when the timeout occurs.
+  In QUIC, persistent congestion is detected when processing an acknowledgement, after the corresponding
+  losses. BBR could already have reacted to these losses, so we keep the state saved at the
+  first of them. It is restored if all these losses are found spurious, including
+  the losses detected by a timer.
+
+* ACK frequency: it does not depend on the state of BBR, except for Startup. We do not follow
+  yet the recommendation to request more frequent acknowledgements when probing for bandwidth, and
+  prompt acknowledgements in ProbeRTT.
 
 # Failed experiments
 
 In {{improv}}, we provide a list of improvements to BBR to better serve real-time applications.
 We validated these improvements with a mix of simulations and real-life testing. We also considered
 other improvements, which appeared logical at first sight but were not validated by simulations or
-experience: pushing the bandwidth limit by injecting fake traffic; and,
+experience: reacting to the PTO timer; pushing the bandwidth limit by injecting fake traffic; and,
+limiting the flow control credits of low priority streams.
+
+## Reacting to the PTO timer {#pto-reaction}
+
+The first version of this draft proposed an explicit handling of suspension. During a Wi-Fi
+suspension, the sender does not receive any acknowledgement, which causes the PTO timer to expire.
+BBR reacted to the first PTO by entering a "PTO recovery" mode, in which only a single packet was sent after
+each timer event. The first acknowledgement ended that mode, and BBR re-entered Startup.
+
+We do not recommend that anymore. A PTO is not a proof of congestion. It may be caused by a
+suspension, but also by a few lost packets at the end of a transmission. QUIC
+already limits the transmissions after a PTO, and defines persistent congestion
+as the signal that requires a strong reaction (see {{Section 7.6 of RFC9002}}). The BBR specification
+{{I-D.ietf-ccwg-bbr}} does not define a specific reaction to a PTO either.
+
+The benefits were also small. We compared BBR with and without the reaction to the PTO in 75
+simulation scenarios. There was no significant difference in 69 of them. Without the reaction:
+
+* the average latency of a media connection is 16% lower when the path loses all packets
+  during two intervals of one second,
+
+* the completion time is 3% longer in a test of repeated Wi-Fi suspensions, and 13% longer
+  in a test in which the path RTT changes,
+
+* the media latency is higher in three scenarios of bad Wi-Fi or Wi-Fi suspension: 7% for the average
+  latency in one of them, and 25 to 30% for the maximum latency in the other two.
+
+The detection of feedback loss addresses the main issue, building
+queues during the suspension, without assuming that a PTO indicates one.
 
 ## Push limits with fake traffic
 
@@ -465,9 +575,8 @@ through a series of pull requests:
   implement BBRv3 based on {{I-D.cardwell-iccrg-bbr-congestion-control}} and
   {{BBRv3-Slides}}.
 * [Add Startup resume state, PR 1629](https://github.com/private-octopus/picoquic/pull/1629):
-  implementation in BBR of the
-  ["careful resume" draft](https://datatracker.ietf.org/doc/draft-ietf-tsvwg-careful-resume/)
-* [Add RTT tests to BBRv3, PR 1634](https://github.com/private-octopus/picoquic/pull/1629):
+  implementation in BBR of "careful resume" {{RFC9959}}.
+* [Add RTT tests to BBRv3, PR 1634](https://github.com/private-octopus/picoquic/pull/1634):
   implement "exit startup on RTT increase".
 * [Fix BBR Probe UP and probe RTT, PR 1670](https://github.com/private-octopus/picoquic/pull/1670):
   implement "Exit ProbeBW-Up on delay increase".
@@ -477,9 +586,33 @@ through a series of pull requests:
 * [Notification of loss of feedback, PR 1680](https://github.com/private-octopus/picoquic/pull/1680):
   implement "Detection of feedback loss".
 * [Reenter startup after big BW increase, PR 1699](https://github.com/private-octopus/picoquic/pull/1699):
-  If the measured bandwidth if larger than twice the bandwidth when entering the probe state,
-  re-enter startup. This fixes issues when exiting a "Spotty or Bad Wi-Fi Transmission" condition,
+  If the measured bandwidth is much larger than the bandwidth when entering the probe state,
+  re-enter startup, see {{bw-ceiling}}. This fixes issues when exiting a "Spotty or Bad Wi-Fi Transmission" condition,
   making sure that the measured bandwidth quickly catches up with the new conditions.
+* [Aligning with BBR draft-07, part 1, PR 2495](https://github.com/private-octopus/picoquic/pull/2495) and
+  [part 2, PR 2497](https://github.com/private-octopus/picoquic/pull/2497):
+  align the code with {{I-D.ietf-ccwg-bbr}}, and stop reacting to the PTO timer.
+
+The extensions are turned on by default. Each of them can be turned off with an option of the
+congestion control algorithm. The option "X" turns off all the
+extensions, in which case the state machine and the path model follow {{I-D.ietf-ccwg-bbr}},
+with the choices described above.
+The detection of feedback loss also requires that the application asks for it.
+
+The implementation also keeps five behaviors that predate the current BBR specification.
+We have not measured the individual effects of the first four yet:
+
+* reducing the congestion window during recovery, using packet conservation,
+
+* ignoring the losses of 3 packets or less,
+
+* staying in Drain until the queue is drained, without a limit of 3 rounds,
+
+* exiting Startup after 6 discontiguous ranges of lost packets, instead of 6 losses,
+
+* computing the initial pacing rate for an RTT of 250ms, instead of 1ms and then the first RTT
+  sample. In our simulations, the faster initial pacing increased the maximum latency of media
+  connections, by 14% in several scenarios and by a factor of 2 in one of them.
 
 --- back
 
